@@ -10,6 +10,40 @@ const ALARM_WAKE_INTERVAL_MINUTES =
 // 60s extraction budget + 8s buffer so background.js can return tab_timeout
 // before the FastAPI request-level timeout expires.
 const TAB_TIMEOUT = 68000;
+const UPLOAD_BUDGET = 60000;
+// Kept in the worker only: never persist tickets, image bytes or file paths.
+const uploads = new Map();
+
+function rememberUpload(data) {
+  if (!data.image_count) return;
+  uploads.set(data.query_id, {
+    ticket: data.image_ticket, count: data.image_count, query: data.query, server: serverUrl,
+  });
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message.type !== "GET_ATTACHMENT") return;
+  const { queryId, index } = message;
+  const upload = uploads.get(queryId);
+  const expected = sender.tab
+    ? sender.frameId === 0 && activeTabs.get(sender.tab.id)?.queryId === queryId
+    : offscreenQueries.has(queryId);
+  if (!upload || !expected || sender.id !== chrome.runtime.id ||
+      !sender.url?.startsWith("https://www.google.com/search?") ||
+      !Number.isInteger(index) || index < 0 || index >= upload.count) {
+    sendResponse({ error: "image_unavailable" });
+    return;
+  }
+  fetch(`${upload.server}/attachment/${queryId}/${index}`, {
+    headers: { "X-Image-Ticket": upload.ticket },
+    cache: "no-store", redirect: "error", signal: AbortSignal.timeout(UPLOAD_BUDGET),
+  }).then(async response => {
+    if (!response.ok) throw new Error();
+    const bytes = await response.text();
+    sendResponse({ bytes, count: upload.count, query: upload.query });
+  }).catch(() => sendResponse({ error: "image_unavailable" }));
+  return true;
+});
 const IMAGE_TAB_TIMEOUT = 170000; // 170s — image generation takes 1-2 min
 const ALARM_NAME = "poll-server";
 const GOOGLE_ACCOUNT_SCAN_LIMIT = 10;
@@ -470,18 +504,24 @@ async function startOffscreenQuery(data, frameUrl, { authuser = 0, fast = false 
   offscreenQueries.set(data.query_id, {
     timeoutId: setTimeout(
       () => finishOffscreenQuery(data.query_id, { markdown: "", citations: [], error: "tab_timeout" }),
-      TAB_TIMEOUT
+      TAB_TIMEOUT + (data.image_count ? UPLOAD_BUDGET : 0)
     ),
     threadId: data.thread_id,
     authuser,
     fast,
   });
-  await chrome.runtime.sendMessage({
-    target: "offscreen",
-    type: "OPEN_FRAME",
-    url: frameUrl,
-    key: data.query_id,
-  });
+  try {
+    await chrome.runtime.sendMessage({
+      target: "offscreen",
+      type: "OPEN_FRAME",
+      url: frameUrl,
+      key: data.query_id,
+    });
+  } catch (error) {
+    clearTimeout(offscreenQueries.get(data.query_id)?.timeoutId);
+    offscreenQueries.delete(data.query_id);
+    throw error;
+  }
 }
 
 function useOffscreen() {
@@ -489,7 +529,9 @@ function useOffscreen() {
 }
 
 async function startOffscreenFollowUp(data, threadInfo) {
-  const hash = new URLSearchParams({ _resume: "1", _oq: data.query_id, _fq: data.query });
+  const hash = new URLSearchParams({ _resume: "1", _oq: data.query_id });
+  if (data.image_count) hash.set("_upload", data.query_id);
+  else hash.set("_fq", data.query);
   await startOffscreenQuery(data, `${threadInfo.url}#${hash}`, {
     authuser: threadInfo.authuser,
     fast: threadInfo.fast,
@@ -509,7 +551,7 @@ async function finishOffscreenQuery(queryId, result, pageUrl = null) {
       url: stripHash(pageUrl),
       parkedAt: Date.now(),
     });
-    await saveThreadTabs();
+    await saveThreadTabs().catch(() => {});
   }
   await postResult(queryId, result).catch(() => {});
   await chrome.runtime
@@ -724,7 +766,7 @@ async function trackActiveTab(tabId, {
     isFollowUp,
     authuser,
     fast,
-    deadlineAt: Date.now() + TAB_TIMEOUT,
+    deadlineAt: Date.now() + TAB_TIMEOUT + (uploads.has(queryId) ? UPLOAD_BUDGET : 0),
     timeoutId: null,
   };
 
@@ -792,7 +834,7 @@ async function pollServer() {
   let nextPollDelay = POLL_INTERVAL;
 
   try {
-    const resp = await fetch(`${serverUrl}/pending?wait=${LONG_POLL_WAIT_SECONDS}`, {
+    const resp = await fetch(`${serverUrl}/pending?wait=${LONG_POLL_WAIT_SECONDS}&image_input=true`, {
       signal: AbortSignal.timeout((LONG_POLL_WAIT_SECONDS + 5) * 1000),
     });
     if (resp.ok) {
@@ -802,7 +844,8 @@ async function pollServer() {
       const data = await resp.json();
 
       // Process thread closures first
-      if (data.close_threads) {
+      if (data.close_threads?.length) {
+        nextPollDelay = 0;
         for (const threadId of data.close_threads) {
           await closeThread(threadId);
         }
@@ -814,13 +857,16 @@ async function pollServer() {
       // Dispatch query
       if (data.query_id && data.query) {
         nextPollDelay = 0;
+        rememberUpload(data);
         if (data.pipeline === "image") {
           await handleImageQuery(data);
         } else if (data.type === "follow_up") {
           // Not awaited: a resumed tab can take seconds to accept the message.
-          handleFollowUp(data).catch((error) => console.error("Follow-up failed", error));
+          handleFollowUp(data).catch(() => postResult(data.query_id, {
+            error: "thread_resume_failed", markdown: "", citations: [],
+          }).catch(() => {}));
         } else {
-          await handleNewQuery(data, {
+          handleNewQuery(data, {
             fast: data.mode === "fast",
             authuser: data.authuser !== undefined && data.authuser !== null ? data.authuser : null,
           });
@@ -847,20 +893,25 @@ async function handleNewQuery(data, { fast = false, authuser = null } = {}) {
   await ensureInitialized();
   try {
     const effectiveAuthUser = resolveSearchAuthUser(authuser);
-    const url = buildSearchUrl(data.query, {
+    const url = buildSearchUrl(data.image_count ? "" : data.query, {
       fast,
       authuser: effectiveAuthUser,
       hl: data.hl,
       gl: data.gl,
     });
+    const hash = new URLSearchParams();
+    if (data.image_count) hash.set("_upload", data.query_id);
     if (useOffscreen()) {
-      await startOffscreenQuery(data, `${url}#_oq=${data.query_id}`, {
+      hash.set("_oq", data.query_id);
+      await startOffscreenQuery(data, `${url}#${hash}`, {
         authuser: effectiveAuthUser,
         fast,
       });
       return true;
     }
-    const tab = await chrome.tabs.create({ url, active: false });
+    const tab = await chrome.tabs.create({
+      url: data.image_count ? `${url}#${hash}` : url, active: false,
+    });
 
     threadTabs.set(data.thread_id, {
       tabId: tab.id,
@@ -904,7 +955,7 @@ async function sendFollowUpWhenReady(tabId, message) {
   const deadline = Date.now() + RESUME_READY_TIMEOUT;
   for (;;) {
     try {
-      return await chrome.tabs.sendMessage(tabId, message);
+      return await chrome.tabs.sendMessage(tabId, message, { frameId: 0 });
     } catch (err) {
       if (Date.now() > deadline) throw err;
       await new Promise((r) => setTimeout(r, 500));
@@ -992,6 +1043,7 @@ async function handleFollowUp(data) {
       type: "FOLLOW_UP_QUERY",
       query: data.query,
       queryId: data.query_id,
+      imageCount: data.image_count,
     });
     // Content script rejected (e.g. follow_up_in_progress)
     if (response && response.received === false) {
@@ -1042,6 +1094,7 @@ async function handleTimeout(tabId, queryId, threadId, isFollowUp) {
 }
 
 async function postResult(queryId, data) {
+  uploads.delete(queryId);
   await fetch(`${serverUrl}/result/${queryId}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -1115,7 +1168,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     // Quota exhausted — rotate to next account, then fall back to fast mode
-    if (message.data?.error === "quota_exhausted_pro") {
+    // Do not silently replay a private attachment under a different account,
+    // or retry the question as text after its one-shot images were consumed.
+    if (message.data?.error === "quota_exhausted_pro" && !uploads.has(entry.queryId)) {
       let state = queryRetryState.get(entry.queryId);
       if (!state) {
         state = { triedAuthUsers: new Set(), triedFast: false, refreshedAccounts: false };

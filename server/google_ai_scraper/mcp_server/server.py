@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -14,6 +15,7 @@ import httpx
 from mcp.server.fastmcp import FastMCP, Image
 
 from google_ai_scraper import __version__
+from google_ai_scraper.attachments import MAX_IMAGES, prepare_images
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 15551
@@ -21,15 +23,36 @@ SERVER_URL = os.environ.get("GOOGLE_AI_SCRAPER_URL", f"http://{DEFAULT_HOST}:{DE
 CLOSE_AFTER_SEARCH = os.environ.get("GOOGLE_AI_SCRAPER_CLOSE_AFTER_SEARCH", "1").lower() not in ("0", "false", "no")
 SEARCH_MANY_MAX = 10
 SEARCH_MANY_CONCURRENCY = 5
-REQUEST_TIMEOUT = 75.0  # seconds — slightly above FastAPI query timeout
-IMAGE_REQUEST_TIMEOUT = 185.0  # seconds — image generation takes 1-2 min
+REQUEST_TIMEOUT = 120.0  # above the 110s relay budget
+ATTACHMENT_TIMEOUT = 180.0
+IMAGE_REQUEST_TIMEOUT = 230.0  # seconds — image generation takes 1-2 min
 BACKEND_STARTUP_TIMEOUT = 10.0
 HEALTHCHECK_TIMEOUT = 1.5
 
 AUTO_MANAGE_SERVER = False
 MANAGED_BACKEND_PORT: int | None = None
 
-mcp = FastMCP("google-ai-mode", port=8001)
+LOCAL_IMAGES = True
+_client: httpx.AsyncClient | None = None
+
+
+def _http_client():
+    return httpx.AsyncClient(base_url=SERVER_URL, timeout=REQUEST_TIMEOUT,
+                             trust_env=_manageable_local_port(SERVER_URL) is None)
+
+
+@asynccontextmanager
+async def _lifespan(_server):
+    global _client
+    async with _http_client() as client:
+        _client = client
+        try:
+            yield {}
+        finally:
+            _client = None
+
+
+mcp = FastMCP("google-ai-mode", port=8001, lifespan=_lifespan)
 
 
 def _server_url_for_port(port: int) -> str:
@@ -291,6 +314,15 @@ def _ensure_backend_current(server_url: str, port: int):
     if not _backend_healthy(server_url):
         # Not running — _ensure_local_backend will handle spawning
         return
+    # A shared relay may still own another client's in-flight or resumable
+    # conversations. Leave it intact until an idle startup can upgrade it.
+    try:
+        state = httpx.get(f"{server_url.rstrip('/')}/health", timeout=HEALTHCHECK_TIMEOUT,
+                          trust_env=False).json()
+    except (httpx.HTTPError, ValueError):
+        return
+    if any(state.get(k) for k in ("pending", "pending_images", "active_threads")):
+        return
     # Backend is running but version is wrong or missing (no /version endpoint = very old)
     _kill_stale_backend(port)
     # If PID file kill didn't work (old backend without PID file), kill by port
@@ -326,7 +358,9 @@ def _run_backend(port: int):
 async def _request(method: str, path: str, **kwargs) -> dict:
     """Make a request to the FastAPI server, returning a dict (never raises)."""
     async def do_request():
-        async with httpx.AsyncClient(base_url=SERVER_URL, timeout=REQUEST_TIMEOUT) as client:
+        if _client is not None:
+            return await _client.request(method, path, **kwargs)
+        async with _http_client() as client:
             return await client.request(method, path, **kwargs)
 
     try:
@@ -334,7 +368,7 @@ async def _request(method: str, path: str, **kwargs) -> dict:
     except httpx.ConnectError:
         if AUTO_MANAGE_SERVER and MANAGED_BACKEND_PORT is not None:
             try:
-                _ensure_local_backend(SERVER_URL, MANAGED_BACKEND_PORT)
+                await asyncio.to_thread(_ensure_local_backend, SERVER_URL, MANAGED_BACKEND_PORT)
                 resp = await do_request()
             except httpx.ConnectError:
                 return {"error": "Cannot connect to FastAPI server at " + SERVER_URL}
@@ -357,6 +391,9 @@ async def _request(method: str, path: str, **kwargs) -> dict:
         detail = resp.text
 
     match resp.status_code:
+        case 405 if method == "POST" and path == "/ask":
+            return {"error": "image_relay_outdated",
+                    "hint": "Restart the updated MCP when the shared relay has no active threads."}
         case 503:
             return {"error": f"Extension not connected: {detail}"}
         case 504:
@@ -370,6 +407,10 @@ async def _request(method: str, path: str, **kwargs) -> dict:
 
 
 ERROR_HINTS = {
+    "quota_exhausted_pro": "Account quota exhausted. Select an authorized account or retry later.",
+    "image_extension_outdated": "Reload the updated browser extension and check health().image_input.",
+    "image_upload_failed": "Google did not confirm all attachments. Check file limits and retry.",
+    "image_unavailable": "Attachment expired or the extension restarted. Retry the image question.",
     "google_captcha": "Google asked for a CAPTCHA. Open https://www.google.com/search?udm=50&q=test in the browser, solve it, then retry.",
     "tab_timeout": "Google did not finish an answer in time. Retry the search.",
     "no_ai_overview": "Google showed no AI answer for this query. Rephrase it as a question.",
@@ -383,10 +424,37 @@ def _dumps(result) -> str:
     return json.dumps(result, ensure_ascii=False)
 
 
-async def _ask(params: dict) -> dict:
+def _image_error(message: str):
+    return {"error": "invalid_images", "hint": message}
+
+
+async def _prepare(paths: list[str]) -> list[bytes]:
+    if not LOCAL_IMAGES or _manageable_local_port(SERVER_URL) is None:
+        raise ValueError("local screenshots require stdio and a loopback HTTP relay")
+    return await prepare_images(paths)
+
+
+async def _ask(params: dict, images: list[str] | None = None, shared: list[bytes] | None = None) -> dict:
     if CLOSE_AFTER_SEARCH:
         params["close_thread"] = "true"
-    result = await _request("GET", "/ask", params=params)
+    if images or shared:
+        try:
+            if len(shared or []) + len(images or []) > MAX_IMAGES:
+                raise ValueError("up to 10 images per question including shared images; continue with follow_up")
+            files = (shared or []) + (await _prepare(images) if images else [])
+        except ValueError as exc:
+            return _image_error(str(exc))
+        # Never put file names, base64 or local paths in a URL or log.
+        async def body():
+            for file in files:
+                yield file
+
+        result = await _request("POST", "/ask", params=params, content=body(),
+                                headers={"Content-Type": "application/octet-stream",
+                                         "X-Image-Sizes": ",".join(str(len(f)) for f in files)},
+                                timeout=ATTACHMENT_TIMEOUT)
+    else:
+        result = await _request("GET", "/ask", params=params)
     error = result.get("error")
     if error:
         hint = ERROR_HINTS.get(error.split(":", 1)[0])
@@ -413,6 +481,7 @@ async def search(
     authuser: int | None = None,
     hl: str | None = None,
     gl: str | None = None,
+    images: list[str] | None = None,
 ) -> str:
     """Ask Google AI Mode. Returns markdown + citations + thread_id for follow-ups. Threads auto-expire after 2 min inactivity (30 min when GOOGLE_AI_SCRAPER_CLOSE_AFTER_SEARCH is set).
 
@@ -423,17 +492,20 @@ async def search(
 
     Args:
         query: The question.
+        images: Optional 1–10 absolute local PNG/JPEG/WebP paths in order. Uploads pixels to
+                Google, not public hosting. Use only authorized screenshots. For design review
+                ask about what is visible; continue via follow_up with or without new images.
         mode: "pro" (default). "fast" uses Google's standard model; it was not faster on simple
               facts in tests and returned fewer sources, so keep the default.
         authuser: Google account index (0, 1, 2, ...) to use for this search.
                   If omitted, uses the account selected in the browser extension.
-                  On quota exhaustion, the extension auto-rotates through available accounts.
+                  Attachments are not automatically replayed on another account.
         hl: Google interface language ("en", "ru", "pt-BR"). The answer itself follows the language
             of the query, so ask in the language you want the answer in.
         gl: Country to localize results for ("us", "de", "ru"): prices, availability, local news.
             Default: the user's location.
     """
-    return _dumps(await _ask(_search_params(query, mode, authuser, hl, gl)))
+    return _dumps(await _ask(_search_params(query, mode, authuser, hl, gl), images))
 
 
 @mcp.tool()
@@ -442,6 +514,9 @@ async def search_many(
     mode: str = "pro",
     hl: str | None = None,
     gl: str | None = None,
+    images: list[str] | None = None,
+    images_by_query: list[list[str]] | None = None,
+    authuser: int | None = None,
 ) -> str:
     """Run several independent searches in parallel, one browser tab each. Faster than calling search repeatedly.
 
@@ -449,23 +524,35 @@ async def search_many(
 
     Args:
         queries: 1 to 10 search queries.
-        mode, hl, gl: As in search, applied to every query.
+        images: Shared local screenshots sent to Google for EVERY question (as in search).
+        images_by_query: One list of paths per query, appended after shared images. Use [] for
+                         no extra images. Up to 10 images total per question.
+        mode, hl, gl, authuser: As in search, applied to every query.
     """
     if not 1 <= len(queries) <= SEARCH_MANY_MAX:
         return _dumps({"error": f"queries must contain 1 to {SEARCH_MANY_MAX} items"})
+    if images_by_query is not None and len(images_by_query) != len(queries):
+        return _dumps(_image_error("provide one images_by_query list per question"))
+    groups = images_by_query or [[] for _ in queries]
+    if any(len(images or []) + len(group) > MAX_IMAGES for group in groups):
+        return _dumps(_image_error("up to 10 images per question including shared images"))
+    try:
+        shared = await _prepare(images) if images else []
+    except ValueError as exc:
+        return _dumps(_image_error(str(exc)))
     limit = asyncio.Semaphore(SEARCH_MANY_CONCURRENCY)
 
-    async def one(query: str) -> dict:
+    async def one(query: str, paths: list[str]) -> dict:
         async with limit:
-            return await _ask(_search_params(query, mode, None, hl, gl))
+            return await _ask(_search_params(query, mode, authuser, hl, gl), paths, shared)
 
-    return _dumps(await asyncio.gather(*(one(q) for q in queries)))
+    return _dumps(await asyncio.gather(*(one(q, paths) for q, paths in zip(queries, groups))))
 
 
 @mcp.tool()
-async def follow_up(query: str, thread_id: str) -> str:
-    """Continue a conversation in an existing thread. Use the thread_id from a previous search result."""
-    return _dumps(await _ask({"q": query, "thread_id": thread_id}))
+async def follow_up(query: str, thread_id: str, images: list[str] | None = None) -> str:
+    """Continue a conversation in an existing thread. Use a search thread_id; optionally upload up to 10 NEW local images as in search. Omit images to discuss prior screenshots."""
+    return _dumps(await _ask({"q": query, "thread_id": thread_id}, images))
 
 
 @mcp.tool()
@@ -541,7 +628,8 @@ def main():
     parser.add_argument("--extension", action="store_true", help="Copy the browser extension to a stable folder and print how to load it")
     args = parser.parse_args()
 
-    global AUTO_MANAGE_SERVER, MANAGED_BACKEND_PORT, SERVER_URL
+    global AUTO_MANAGE_SERVER, MANAGED_BACKEND_PORT, SERVER_URL, LOCAL_IMAGES
+    LOCAL_IMAGES = not args.sse
 
     if args.extension:
         _install_extension()

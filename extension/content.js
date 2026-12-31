@@ -100,6 +100,7 @@
   // the query id of a search run in an offscreen-document iframe and _fq the
   // follow-up to ask there.
   const hashParams = new URLSearchParams(window.location.hash.slice(1));
+  const uploadKey = hashParams.get("_upload");
   const isResumedThread = hashParams.has("_resume");
   const inOffscreenFrame = window.top !== window && hashParams.has("_oq");
   const offscreenKey = inOffscreenFrame ? hashParams.get("_oq") : null;
@@ -294,8 +295,19 @@
 
   function mathHolderText(holder) {
     const svg = holder.querySelector("svg");
-    if (svg && svg.querySelector("text")) return mathSvgToText(svg);
     const math = holder.querySelector("math");
+    // For simple radicals Google's SVG paints the root sign *after* the
+    // number (144√). MathML retains the actual expression order.
+    if (math?.querySelector("msqrt") &&
+        !math.querySelector("mfrac,msup,msub,msubsup,mroot,mover,munder,mtable")) {
+      const copy = math.cloneNode(true);
+      copy.querySelectorAll("annotation, annotation-xml").forEach(el => el.remove());
+      [...copy.querySelectorAll("msqrt")].reverse().forEach(el => {
+        el.replaceWith(document.createTextNode(`√(${el.textContent})`));
+      });
+      return copy.textContent.normalize("NFKC");
+    }
+    if (svg && svg.querySelector("text")) return mathSvgToText(svg);
     if (!math) return "";
     const copy = math.cloneNode(true);
     copy.querySelectorAll("annotation, annotation-xml").forEach((el) => el.remove());
@@ -332,6 +344,11 @@
       if (
         style.display === "none" ||
         style.visibility === "hidden" ||
+        // Google also marks real answer blocks data-sae and fades them in.
+        // Never drop their text just because a hidden frame is at opacity 0.
+        (el.matches("span[data-sae]") && !el.childElementCount &&
+          el.style.pointerEvents === "none" && el.style.opacity === "0" &&
+          /^\[[^\]]+\]$/.test(el.textContent.trim())) ||
         el.getAttribute("aria-hidden") === "true"
       ) {
         hidden.push(el);
@@ -514,6 +531,7 @@
     let pollTimer = null;
     let maxTimer = null;
     let stableTimer = null;
+    let queued = null;
     let obs = null;
     let finished = false;
     let lastResult = { markdown: "", citations: [], error: fallbackError };
@@ -524,7 +542,8 @@
       finished = true;
       if (obs) obs.disconnect();
       clearInterval(pollTimer);
-       clearTimeout(stableTimer);
+      clearTimeout(stableTimer);
+      clearTimeout(queued);
       clearTimeout(maxTimer);
       onDone(result);
     }
@@ -555,7 +574,11 @@
             lastMeaningfulSignature = signature;
             clearTimeout(stableTimer);
             stableTimer = setTimeout(
-              () => finish(result),
+              () => {
+                // Include late text/citations even if a coalesced update is pending.
+                attempt();
+                if (signature === lastMeaningfulSignature) finish(lastResult);
+              },
               EXTRACTION_STABILITY_DELAY
             );
           }
@@ -573,13 +596,22 @@
     }
 
     obs = new MutationObserver(() => {
-      attempt();
+      // Streaming can mutate the DOM many times per frame. Avoid cloning
+      // and converting the entire answer on every token. Never defer completion.
+      const cols = document.querySelectorAll('[data-container-id="main-col"]');
+      if (isAnswerComplete(cols[cols.length - 1])) {
+        attempt();
+      } else if (queued === null) {
+        queued = setTimeout(() => {
+          queued = null;
+          attempt();
+        }, 80);
+      }
     });
 
     obs.observe(document.body, {
-      childList: true,
-      subtree: true,
-      characterData: true,
+      childList: true, subtree: true, characterData: true,
+      attributes: true, attributeFilter: ["data-snt"],
     });
 
     pollTimer = setInterval(attempt, EXTRACTION_POLL_INTERVAL);
@@ -684,7 +716,7 @@
   }
 
   // --- Initial scrape ---
-  if (!isResumedThread) {
+  if (!isResumedThread && !uploadKey) {
     waitForExtraction(
       tryExtractInitialOverview,
       (result) => sendResult(result),
@@ -707,22 +739,87 @@
     }
 
     followUpInProgress = true;
-    handleFollowUp(message.query, message.queryId);
+    handleFollowUp(message.query, message.queryId, message.imageCount);
     sendResponse({ received: true });
   });
 
-  if (inOffscreenFrame && isResumedThread && hashParams.has("_fq")) {
+  if (uploadKey) {
+    followUpInProgress = true;
+    handleFollowUp("", uploadKey, true);
+  } else if (inOffscreenFrame && isResumedThread && hashParams.has("_fq")) {
     followUpInProgress = true;
     handleFollowUp(hashParams.get("_fq"), offscreenKey);
   }
 
-  async function handleFollowUp(query, queryId) {
+  // Resolve on the actual DOM change, not a fixed sleep. Always release
+  // observers (including on timeout or an exception in the predicate).
+  function until(check, timeout) {
+    return new Promise((resolve, reject) => {
+      const observer = new MutationObserver(test);
+      const timer = setTimeout(() => done(null), timeout);
+      function done(value, error) {
+        clearTimeout(timer);
+        observer.disconnect();
+        if (error) reject(error);
+        else resolve(value);
+      }
+      function test() {
+        try {
+          const value = check();
+          if (value) done(value);
+        } catch (error) {
+          done(null, error);
+        }
+      }
+      observer.observe(document.body, { childList: true, subtree: true, attributes: true,
+        attributeFilter: ["class", "disabled", "aria-disabled", "style", "data-snt"] });
+      test();
+    });
+  }
+
+  async function attachImages(textbox, queryId) {
+    const transfer = new DataTransfer();
+    let count = 1, query;
+    for (let index = 0; index < count; index++) {
+      const part = await chrome.runtime.sendMessage({ type: "GET_ATTACHMENT", queryId, index });
+      if (!part?.bytes || !Number.isInteger(part.count) || part.count < 1 || part.count > 10 ||
+          (index && part.count !== count)) return null;
+      count = part.count;
+      query = part.query;
+      const bytes = Uint8Array.fromBase64
+        ? Uint8Array.fromBase64(part.bytes)
+        : Uint8Array.from(atob(part.bytes), c => c.charCodeAt(0));
+      transfer.items.add(new File([bytes], `screenshot-${index + 1}.png`, { type: "image/png" }));
+    }
+    // Synthetic event only: never read or replace the user's clipboard.
+    textbox.focus();
+    textbox.dispatchEvent(new ClipboardEvent("paste", {
+      bubbles: true, cancelable: true, clipboardData: transfer,
+    }));
+    return { query, count };
+  }
+
+  function imagesReady(textbox, count) {
+    const chips = followUpButtonScope(textbox).querySelectorAll('[data-s2a-modality="image"]');
+    return chips.length === count && [...chips].every(chip =>
+      chip.querySelector("img") && ![...chip.querySelectorAll('[role="progressbar"]')].some(isShown)
+    );
+  }
+
+  function appearedButton(textbox, before) {
+    const buttons = [...followUpButtonScope(textbox).querySelectorAll("button")].filter(
+      (btn) => isUsableButton(btn) && !before.has(btn)
+    );
+    return buttons.length === 1 ? buttons[0] : null;
+  }
+
+  async function handleFollowUp(query, queryId, withImages = false) {
     try {
       // 1. Find the follow-up input (textarea or contenteditable div)
       if (isResumedThread) {
         await waitForResumedConversation();
       }
-      let textbox = findFollowUpInput();
+      let textbox = withImages ? await until(findFollowUpInput, RESUME_RENDER_TIMEOUT) : findFollowUpInput();
 
       // If not visible, try clicking an expand/show-more button
       if (!textbox) {
@@ -736,8 +833,7 @@
             )
           ) {
             btn.click();
-            await new Promise((r) => setTimeout(r, 1000));
-            textbox = findFollowUpInput();
+            textbox = await until(findFollowUpInput, 1000);
             break;
           }
         }
@@ -766,6 +862,16 @@
       const usableButtonsBefore = new Set(
         [...followUpButtonScope(textbox).querySelectorAll("button")].filter(isUsableButton)
       );
+      let count = 0;
+      if (withImages) {
+        const upload = await attachImages(textbox, queryId);
+        if (!upload) {
+          sendResult({ markdown: "", citations: [], error: "image_unavailable" });
+          followUpInProgress = false;
+          return;
+        }
+        ({ query, count } = upload);
+      }
       textbox.focus();
       if (textbox.tagName === "TEXTAREA" || textbox.tagName === "INPUT") {
         // Native input: set value and fire input event
@@ -787,16 +893,19 @@
         document.execCommand("insertText", false, query);
       }
 
-      // Small delay for UI to react (e.g. show submit button)
-      await new Promise((r) => setTimeout(r, FOLLOW_UP_INPUT_SETTLE_DELAY));
-
-      // 4. Submit: find nearby submit button or press Enter
-      const submitted = await submitFollowUp(textbox, usableButtonsBefore);
-      if (!submitted) {
-        sendResult({ markdown: "", citations: [], error: "follow_up_submit_failed" });
+      const button = await until(() =>
+        (!count || imagesReady(textbox, count)) && appearedButton(textbox, usableButtonsBefore),
+        count ? 45000 : FOLLOW_UP_INPUT_SETTLE_DELAY
+      );
+      if (count && !button) {
+        sendResult({ markdown: "", citations: [], error: "image_upload_failed" });
         followUpInProgress = false;
         return;
       }
+
+      // 4. Submit: find nearby submit button or press Enter
+      if (button) button.click();
+      else submitFollowUp(textbox);
 
       // 5. Wait until the newly rendered follow-up is actually extractable.
       waitForExtraction(
@@ -815,6 +924,10 @@
 
   async function waitForResumedConversation() {
     const deadline = Date.now() + RESUME_RENDER_TIMEOUT;
+    const ready = () => {
+      const cols = document.querySelectorAll('[data-container-id="main-col"]');
+      return isAnswerComplete(cols[cols.length - 1]) && findFollowUpInput();
+    };
     let lastCount = -1;
     let stableSince = 0;
     while (Date.now() < deadline) {
@@ -825,7 +938,7 @@
         lastCount = count;
         stableSince = Date.now();
       }
-      await new Promise((r) => setTimeout(r, 250));
+      if (await until(ready, 250)) return;
     }
   }
 
@@ -883,16 +996,7 @@
     return scope;
   }
 
-  async function submitFollowUp(textbox, usableButtonsBefore) {
-    // Strategy 0: the send button becomes usable only once there is text,
-    // which identifies it without relying on localized labels.
-    const appeared = [...followUpButtonScope(textbox).querySelectorAll("button")].filter(
-      (btn) => isUsableButton(btn) && !usableButtonsBefore.has(btn)
-    );
-    if (appeared.length === 1) {
-      appeared[0].click();
-      return true;
-    }
+  function submitFollowUp(textbox) {
 
     // Strategy 1: find a Send/Submit button nearby (walk up a few levels)
     let parent = textbox.parentElement;

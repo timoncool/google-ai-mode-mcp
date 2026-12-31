@@ -22,6 +22,12 @@ MCP client ─stdio─▶ server/google_ai_scraper/mcp_server/server.py
 - **Completion marker.** An answer is complete when Google renders the rating buttons `[data-snt]` under it, in every UI language.
 - **Threads.** A thread stays open for follow-ups for 120 s of inactivity (`THREAD_TTL`). With close-after-search on (the default), the page is closed right after the answer and the thread is parked with its conversation URL for 30 minutes. A follow-up reopens that URL with `#_resume=1&_oq=<id>&_fq=<question>` and types the question there.
 
+## Visual questions
+
+`search` and `follow_up` accept `images` (absolute paths, **max 10 per turn**). `search_many` adds shared `images` and ordered `images_by_query`, **max 10 combined for each question**. Use the returned thread for more, never silently discard inputs. See `skills/google-ai-mode/SKILL.md`. This is separate from image generation.
+
+Only stdio decodes local files, with Pillow. It posts length-delimited PNGs to the local relay. The worker keeps a one-shot ticket out of URLs and storage; the matching Google content script requests one image at a time and dispatches a synthetic paste. It must see all attachment chips and an enabled send button before it submits. No real clipboard or public hosting. An older extension must fail, never send text alone.
+
 ## Answer extraction (`extension/content.js`)
 
 - **`cloneVisible(root)` works on the live tree, then clones.** Hidden elements and the answer footer are dropped there: the footer holds the rating buttons, legal links in a hidden menu and the AI disclaimer. It also does two conversions:
@@ -53,5 +59,5 @@ Selectors that do not depend on the UI language are a requirement. The extension
 - **Extension.** Load `extension/` unpacked in `chrome://extensions`. After editing extension files, press the reload arrow on its card; the relay and MCP do not need a restart.
 - **MCP from a checkout:** `uv run --directory server google-ai-mode-mcp`.
 - **Relay checks:** `curl http://127.0.0.1:15551/health` shows whether the extension is polling. Send non-ASCII questions to `/ask` from Python rather than Git Bash `curl`, which garbles Cyrillic on Windows.
-- **Tests.** Check syntax with `node --check extension/*.js` and run `node tests/background-restart.test.js`. Then verify on real searches through the MCP tools: a plain fact, a formula, a code answer, a Russian question and a follow-up.
+- **Tests.** Check syntax with `node --check extension/*.js` and run `node tests/background-restart.test.js`. Run `python -m unittest discover -s tests` in the server environment. Then verify on real searches through the MCP tools: a plain fact, a formula, a code answer, a Russian question and a follow-up.
 - **Firefox.** After changing shared extension files, run `scripts/sync-firefox-extension.sh`, or copy the changed file into `firefox-extension/`.

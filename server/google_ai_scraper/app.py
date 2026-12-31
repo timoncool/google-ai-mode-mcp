@@ -12,6 +12,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 
 from google_ai_scraper import __version__
+from google_ai_scraper.attachments import MAX_BYTES, MAX_IMAGES
 
 THREAD_TTL = 120  # seconds of inactivity before auto-cleanup
 PARKED_THREAD_TTL = 1800  # closed-tab threads stay resumable by URL this long
@@ -34,7 +35,7 @@ class Thread:
 
 
 class PendingQuery:
-    __slots__ = ("query_id", "query", "event", "result", "thread_id", "query_type", "mode", "authuser", "hl", "gl")
+    __slots__ = ("query_id", "query", "event", "result", "thread_id", "query_type", "mode", "authuser", "hl", "gl", "images", "ticket")
 
     def __init__(
         self,
@@ -46,6 +47,8 @@ class PendingQuery:
         gl: str | None = None,
     ):
         self.query_id: str = uuid.uuid4().hex[:12]
+        self.images: list[bytes] = []
+        self.ticket = uuid.uuid4().hex
         self.query: str = query
         self.event: asyncio.Event = asyncio.Event()
         self.result: dict | None = None
@@ -76,6 +79,7 @@ pending_queries: dict[str, PendingQuery] = {}
 query_queue: deque[PendingQuery] = deque()
 active_threads: dict[str, Thread] = {}
 close_queue: deque[str] = deque()  # thread IDs for extension to close
+last_image_poll: float = 0.0
 last_poll_time: float = 0.0
 work_available = asyncio.Event()  # wakes long-polling /pending
 
@@ -118,10 +122,21 @@ app = FastAPI(lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origin_regex=r"(chrome|moz)-extension://[a-z0-9-]+",
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def restrict_browser_origins(request: Request, call_next):
+    # CORS alone does not stop a website from consuming a long poll or posting a result.
+    origin = request.headers.get("origin")
+    if origin and not re.fullmatch(r"(chrome|moz)-extension://[a-z0-9-]+", origin):
+        return Response(status_code=403)
+    if request.headers.get("sec-fetch-site") == "cross-site" and not origin:
+        return Response(status_code=403)
+    return await call_next(request)
 
 
 class ResultPayload(BaseModel):
@@ -173,6 +188,8 @@ async def health():
     extension_status, poll_age = _extension_poll_snapshot()
     return {
         "status": "ok",
+        "image_input": bool(last_image_poll and time.monotonic() - last_image_poll <= EXTENSION_RECENT_POLL_THRESHOLD),
+        "max_images_per_turn": MAX_IMAGES,
         "pending": len(pending_queries),
         "queued": len(query_queue),
         "active_threads": len(active_threads),
@@ -186,8 +203,41 @@ async def health():
     }
 
 
+async def read_attachments(request: Request) -> list[bytes]:
+    # Only length-delimited, normalized PNGs, never paths or URLs. Bound the
+    # stream before buffering, even if a client lies about Content-Length.
+    sizes = request.headers.get("x-image-sizes", "").split(",")
+    if len(sizes) > MAX_IMAGES or not all(re.fullmatch(r"[0-9]{1,8}", s) for s in sizes):
+        raise HTTPException(400, "invalid image count or sizes")
+    sizes = [int(s) for s in sizes]
+    if any(not 0 < n <= MAX_BYTES for n in sizes):
+        raise HTTPException(413, "image exceeds 20 MiB")
+    if request.headers.get("content-type") != "application/octet-stream":
+        raise HTTPException(415, "expected PNG stream")
+    data = bytearray()
+    images = []
+    total = sum(sizes)
+    async for chunk in request.stream():
+        total -= len(chunk)
+        if total < 0:
+            raise HTTPException(413, "unexpected image bytes")
+        data.extend(chunk)
+        while sizes and len(data) >= sizes[0]:
+            size = sizes.pop(0)
+            image = bytes(memoryview(data)[:size])
+            del data[:size]
+            if not image.startswith(b"\x89PNG\r\n\x1a\n") or not image.endswith(b"IEND\xaeB`\x82"):
+                raise HTTPException(415, "invalid PNG")
+            images.append(image)
+    if total:
+        raise HTTPException(400, "truncated image stream")
+    return images
+
+
+@app.post("/ask")
 @app.get("/ask")
 async def ask(
+    request: Request,
     q: str,
     thread_id: str | None = None,
     close_thread: bool = False,
@@ -204,6 +254,7 @@ async def ask(
     if mode not in ("fast", "pro"):
         raise HTTPException(400, "mode must be 'fast' or 'pro'")
 
+    images = await read_attachments(request) if request.method == "POST" else []
     # Thread validation
     if thread_id:
         thread = active_threads.get(thread_id)
@@ -218,6 +269,7 @@ async def ask(
 
     pq = PendingQuery(q.strip(), thread_id, mode=mode, authuser=authuser, hl=hl, gl=gl)
 
+    pq.images = images
     # Create new thread if this is a new query
     if not thread_id:
         thread = Thread(pq.thread_id)
@@ -229,10 +281,23 @@ async def ask(
     work_available.set()
 
     try:
-        await asyncio.wait_for(pq.event.wait(), timeout=QUERY_TIMEOUT)
+        if images:
+            deadline = time.monotonic() + QUERY_TIMEOUT + 60
+            while not pq.event.is_set():
+                if await request.is_disconnected():
+                    raise HTTPException(499, "client disconnected")
+                if time.monotonic() >= deadline:
+                    raise asyncio.TimeoutError
+                try:
+                    await asyncio.wait_for(pq.event.wait(), timeout=1)
+                except asyncio.TimeoutError:
+                    pass
+        else:
+            await asyncio.wait_for(pq.event.wait(), timeout=QUERY_TIMEOUT)
     except asyncio.TimeoutError:
         raise HTTPException(504, _extension_timeout_message())
     finally:
+        images.clear()
         pending_queries.pop(pq.query_id, None)
         try:
             query_queue.remove(pq)
@@ -258,8 +323,10 @@ async def ask(
 
 
 @app.get("/pending")
-async def get_pending(request: Request, wait: float = 0):
-    global last_poll_time
+async def get_pending(request: Request, wait: float = 0, image_input: bool = False):
+    global last_poll_time, last_image_poll
+    if image_input:
+        last_image_poll = time.monotonic()
     last_poll_time = time.monotonic()
 
     # Long-poll: hold the request until there is work or `wait` runs out.
@@ -279,6 +346,8 @@ async def get_pending(request: Request, wait: float = 0):
             pass
     last_poll_time = time.monotonic()
 
+    if await request.is_disconnected():
+        return {}
     # Drain close_queue
     threads_to_close = []
     while close_queue:
@@ -287,7 +356,12 @@ async def get_pending(request: Request, wait: float = 0):
     # Text queries take priority
     if query_queue:
         pq = query_queue.popleft()
+        if pq.images and not image_input:
+            pq.result = {"error": "image_extension_outdated", "markdown": "", "citations": []}
+            pq.event.set()
+            return {"query_id": None, "close_threads": threads_to_close}
         return {
+            **({"image_count": len(pq.images), "image_ticket": pq.ticket} if pq.images else {}),
             "query_id": pq.query_id,
             "query": pq.query,
             "thread_id": pq.thread_id,
@@ -315,6 +389,17 @@ async def get_pending(request: Request, wait: float = 0):
         "query": None,
         "close_threads": threads_to_close,
     }
+
+
+@app.get("/attachment/{query_id}/{index}")
+async def attachment(query_id: str, index: int, request: Request):
+    pq = pending_queries.get(query_id)
+    if (not pq or request.headers.get("x-image-ticket") != pq.ticket
+            or not 0 <= index < len(pq.images) or not pq.images[index]):
+        raise HTTPException(404, "attachment unavailable")
+    image, pq.images[index] = pq.images[index], b""
+    return Response(content=await asyncio.to_thread(base64.b64encode, image),
+                    media_type="text/plain", headers={"Cache-Control": "no-store"})
 
 
 @app.post("/result/{query_id}")

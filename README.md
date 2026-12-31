@@ -100,13 +100,28 @@ To update, run the command from step 1 again and press the reload arrow on the e
 
 | Tool | What it does |
 |---|---|
-| `search(query, mode, gl, hl)` | One question → answer, `citations`, `thread_id`. `mode="fast"` for quick facts, `gl` for a country |
-| `search_many(queries)` | Up to 10 independent questions in parallel, results in the same order |
-| `follow_up(query, thread_id)` | Next question in the same conversation |
+| `search(query, mode, authuser, hl, gl, images)` | One question → answer, `citations`, `thread_id`. `mode="fast"` for quick facts, `gl` for a country |
+| `search_many(queries, …, images, images_by_query)` | Up to 10 independent questions in parallel, results in the same order |
+| `follow_up(query, thread_id, images)` | Next question in the same conversation |
 | `generate_image(prompt, save_path)` | Image from Google's generator in AI Mode |
 | `health()` | Server and extension status, with a hint if something is off |
 
 Ask in the language you want the answer in: the answer follows the language of the question (`hl` only switches Google's interface).
+
+## Ask about screenshots
+
+Pass **up to 10 images per question**, in order. A follow-up can discuss the same images without uploading them again, or add new ones. For parallel reviews `images` goes to **every** question; `images_by_query` adds one list per question, **10 combined**. Use `[]` for no extras. Excess images are rejected, not truncated.
+
+```python
+search(query="Compare hierarchy in A and B. Which action stands out?", images=["D:/shots/a.png", "D:/shots/b.png"])
+follow_up(query="Did C fix the issue?", thread_id="…", images=["D:/shots/c.png"])
+search_many(queries=["Check legibility in A", "Compare A with B"],
+            images=["D:/shots/a.png"], images_by_query=[[], ["D:/shots/b.png"]])
+```
+
+Use absolute local paths, stdio and a local HTTP relay. PNG, JPEG and WebP stills up to 32 MP and 20 MiB each (also after lossless PNG conversion). Only send images you can share with Google. The selected Google account receives pixels, not local paths or original metadata. No public host, system clipboard or temporary image files. Google may save the conversation. The bridge does not replay uploads under another account.
+
+**Upgrade both ends:** update the server and reload the unpacked extension (2.13 or later). Restart your MCP client to refresh tool schemas. If an older relay is still serving conversations, restart after they expire. Check `health()` for `image_input: true`. [Timing and live checks](benchmarks/2026-12-31.md).
 
 ## Benchmark
 

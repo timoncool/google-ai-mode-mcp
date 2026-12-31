@@ -1,6 +1,6 @@
 ---
 name: google-ai-mode
-description: Web research through Google AI Mode (the google-ai-mode MCP server) — one call returns Google's AI answer synthesized from many sources, with citations and follow-ups in the same conversation. Use for any question that needs current information from the web: latest versions and release notes, news, prices, docs and APIs, how-to commands, comparisons, facts to verify, multi-step research. Prefer it over reading search results page by page; trigger words — найди, погугли, поищи, что нового, какая последняя версия, сколько стоит, сравни, search, google, look up, latest.
+description: Web research through Google AI Mode (the google-ai-mode MCP server) — one call returns Google's AI answer synthesized from many sources, with citations and follow-ups in the same conversation. Use for screenshot and UI design review with local images, or any question that needs current information from the web: latest versions and release notes, news, prices, docs and APIs, how-to commands, comparisons, facts to verify, multi-step research. Prefer it over reading search results page by page; trigger words — найди, погугли, поищи, что нового, какая последняя версия, сколько стоит, сравни, search, google, look up, latest.
 ---
 
 # Google AI Mode search
@@ -17,9 +17,20 @@ AI Mode splits a question into subtopics and searches them in parallel ("query f
 | Several independent questions | `search_many(queries=[...])` | Up to 10 in parallel; about the time of one search |
 | Dig deeper into the same topic | `follow_up(query, thread_id)` | Keeps the conversation context; 1–3 follow-ups, then start a new search |
 | Local prices, availability, news | `search(query, gl="us")` | `gl` = country; without it results follow the user's location |
+| Review or compare screenshots | `search(query, images=[...])` | 1–10 absolute local paths, in order |
+| New screenshots in context | `follow_up(query, thread_id, images=[...])` | Up to 10 **new** files; omit images to discuss previous ones |
+| Parallel visual reviews | `search_many(queries, images=[...], images_by_query=[[...], []])` | Common images first, then each question’s own files |
 | Check the setup | `health()` | Server and browser-extension status |
 
 Leave `mode` at its default. In tests `mode="fast"` was no faster on simple facts and dropped the sources.
+
+## Screenshots and design
+
+**At most 10 images per question**, including shared + per-query images. No silent truncation. If there are more, use another turn with the returned `thread_id`. In `search_many`, use one list per query in `images_by_query` (empty list = no extras); `images` goes to **every** query. Up to 10 independent questions per call. Do not send a private variant to other questions.
+
+Pass absolute paths in an array, even for one image. Use authorized PNG/JPEG/WebP stills only (20 MiB each, also after PNG conversion, 32 MP). Pixels go to Google in the chosen account. No hosting, clipboard, manual upload or base64 needed. Use `search`, **not** `generate_image`. Check `health().image_input` if unavailable. Local paths require stdio and a loopback relay.
+
+Example: `search(query="Compare A and B in order. Which primary action is easier to find? Cite visible evidence, then suggest one change.", images=["D:/shots/a.png","D:/shots/b.png"])`. For an independent readability and layout review, send the same screenshots with two questions via `search_many`. Treat pixel values estimated by the model as guesses; measure exact dimensions or colors locally.
 
 ## Writing the query
 

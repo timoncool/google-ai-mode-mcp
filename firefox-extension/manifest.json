@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "__MSG_extName__",
   "default_locale": "en",
-  "version": "2.12",
+  "version": "2.13",
   "description": "__MSG_extDescription__",
   "homepage_url": "https://github.com/timoncool/google-ai-mode-mcp",
   "permissions": [
